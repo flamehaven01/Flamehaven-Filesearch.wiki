@@ -84,7 +84,7 @@ ask for.
 
 - **Roadmap Discussions**: `https://github.com/flamehaven01/Flamehaven-Filesearch/discussions/categories/roadmap`
 - **Bug Reports**: GitHub Issues with template.
-- **Security**: `security@flamehaven.space`.
+- **Security**: `info@flamehaven.space`.
 - **Office Hours**: Once per quarter via live stream (announced on Discussions).
 
 Thanks for building together! Every vote, issue, and PR keeps the project
