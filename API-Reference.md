@@ -1,4 +1,4 @@
-# API Reference (v1.3.1)
+# API Reference (v1.4.0)
 
 All endpoints return JSON unless otherwise noted. Default base URL:
 `http://localhost:8000`.
@@ -7,9 +7,17 @@ All endpoints return JSON unless otherwise noted. Default base URL:
 
 ## 🔐 Authentication
 
-As of **v1.2.0**, all protected endpoints require **API Key Authentication**.
+Protected endpoints require API key authentication by default.
 
 **Header:** `Authorization: Bearer <your_api_key>`
+
+OAuth2/OIDC JWTs are supported when `OAUTH_ENABLED=1`.
+Use `Authorization: Bearer <jwt_token>`.
+When both API keys and OAuth are enabled, prefer `X-API-Key` for API keys to
+avoid ambiguity with JWTs.
+
+Admin routes require an OAuth role listed in `OAUTH_REQUIRED_ROLES` or a scope
+that maps to `admin` (e.g., `filesearch:admin`).
 
 | Access Level | Required Permission |
 |--------------|---------------------|
@@ -24,7 +32,9 @@ As of **v1.2.0**, all protected endpoints require **API Key Authentication**.
 
 ### `POST /api/search`
 
-New parameters added in **v1.3.1** for **Gravitas DSP** control.
+New parameters added in **v1.4.0** for **Gravitas DSP** control.
+Semantic search uses the in-process index by default and can be routed to the
+PostgreSQL vector backend when `VECTOR_BACKEND=postgres`.
 
 **Body (`application/json`):**
 
@@ -44,8 +54,9 @@ New parameters added in **v1.3.1** for **Gravitas DSP** control.
 | `search_mode` | `string` | `hybrid` | `keyword`, `semantic`, or `hybrid`. |
 | `top_k` | `int` | 5 | Number of semantic results to return. |
 | `threshold` | `float` | 0.5 | Similarity threshold for semantic results. |
+| `vector_backend` | `string` | `auto` | `auto`, `memory`, `postgres`, or `chronos`. |
 
-**Response (v1.3.1 Schema):**
+**Response (v1.4.0 Schema):**
 
 ```json
 {
@@ -53,6 +64,7 @@ New parameters added in **v1.3.1** for **Gravitas DSP** control.
   "answer": "...",
   "refined_query": "SR9 resonance and DI2 capsule integrity check",
   "search_mode": "hybrid",
+  "vector_backend": "auto",
   "search_intent": "informational_technical",
   "semantic_results": [
     {
@@ -62,6 +74,50 @@ New parameters added in **v1.3.1** for **Gravitas DSP** control.
       "snippet": "..."
     }
   ],
+  "request_id": "..."
+}
+```
+
+### `POST /api/search/multimodal`
+
+Multimodal search with text + optional image input. Disabled by default.
+Enable with `MULTIMODAL_ENABLED=1`.
+
+**Image Constraints (v1.4.1+):**
+- **Max Size:** 10MB (configurable via `MULTIMODAL_IMAGE_MAX_MB`)
+- **Timeout:** 30s for vision processing (configurable)
+- **Supported Types:** `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`
+
+If `VISION_ENABLED=1`, image uploads can be pre-processed by a vision delegate
+before embedding (implementation is pluggable: Pillow, Tesseract, or Noop).
+
+**Body (`multipart/form-data`):**
+
+- `query` (required)
+- `store_name` (optional)
+- `model` (optional)
+- `max_tokens` (optional)
+- `temperature` (optional)
+- `image` (optional file)
+- `vector_backend` (optional)
+
+**Response:**
+
+```json
+{
+  "status": "success",
+  "answer": "...",
+  "search_mode": "multimodal",
+  "vector_backend": "auto",
+  "semantic_results": [],
+  "multimodal": {
+    "image_provided": true,
+    "image_ignored": false,
+    "weights": {
+      "text": 1.0,
+      "image": 1.0
+    }
+  },
   "request_id": "..."
 }
 ```
@@ -104,9 +160,13 @@ Exposes 25+ metrics, including:
 - `gravitas_compression_ratio`
 - `semantic_search_threshold_drops_total`
 
+Notes:
+- Disabled by default. Enable with `FLAMEHAVEN_METRICS_ENABLED=1`.
+- Requires admin permission unless the request originates from an internal network.
+
 ---
 
-## 🏗️ SDK Usage (v1.3.1)
+## 🏗️ SDK Usage (v1.4.0)
 
 ```python
 from flamehaven_filesearch import FlamehavenFileSearch
