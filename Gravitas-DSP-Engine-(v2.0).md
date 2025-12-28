@@ -1,3 +1,5 @@
+# Gravitas DSP Engine (v2.0)
+
 The **Gravitas Deterministic Semantic Projection (DSP)** engine is the heart of Flamehaven-Filesearch's semantic capabilities. It provides high-quality vector embeddings without the overhead of heavy Machine Learning libraries.
 
 ---
