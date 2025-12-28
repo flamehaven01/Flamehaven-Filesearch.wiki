@@ -1,183 +1,144 @@
-# Production Deployment Guide
+# Troubleshooting Guide
 
-This playbook describes how to run Flamehaven FileSearch in a secured,
-observable environment. Adjust to match your infrastructure.
-
----
-
-## 1. Reference Architecture
-
-```
-[Client] -> [Reverse Proxy / WAF] -> [Flamehaven API (Uvicorn/Gunicorn)] -> [Document Storage]
-                                                      |
-                                                      +--> [Prometheus/Grafana]
-```
-
-- Reverse proxy terminates TLS (nginx, Traefik, Cloudflare).
-- API runs as non-root user.
-- Persistent storage mounted at `/data/documents`.
+This guide expands on the quick tips in `README.md`. Work through the checklist
+from top to bottom whenever something behaves unexpectedly.
 
 ---
 
-## 2. Docker Deployment
+## 1. Environment & Installation
+
+| Symptom | Root Cause | Resolution |
+|---------|------------|------------|
+| `ModuleNotFoundError: flamehaven_filesearch` | Old pip resolver or partially installed extras | `python -m pip install -U pip` then `pip install -e ".[dev,api]"` |
+| `ImportError: No module named 'google'` | `google-genai` extra missing | `pip install flamehaven-filesearch[google]` or set `allow_offline=True` |
+| `poetry` / `pipx` virtualenv conflicts | PATH still points to global interpreter | Activate the venv explicitly (`source .venv/bin/activate` or `.\.venv\Scripts\Activate`) |
+
+### Verify installation
 
 ```bash
-docker build -t flamehaven-filesearch:1.4.0 .
-
-docker run -d --name flamehaven \
-  -p 8000:8000 \
-  -e GEMINI_API_KEY=$GEMINI_API_KEY \
-  -e DEFAULT_MODEL=gemini-2.5-flash \
-  -e ENVIRONMENT=production \
-  -v /srv/flamehaven/data:/app/data \
-  flamehaven-filesearch:1.4.0
+python -m pip check                 # dependency integrity
+python -m flamehaven_filesearch.cli --help
+python - <<'PY'
+from flamehaven_filesearch import FlamehavenFileSearch
+print("Version:", FlamehavenFileSearch().config.default_model)
+PY
 ```
 
-**Tips**
-
-- Use `--restart unless-stopped`.
-- Set `LOG_LEVEL=info` to reduce noise.
-- On Kubernetes, add readiness probe hitting `/health`.
-
 ---
 
-## 3. Systemd Service (Bare Metal)
+## 2. API Key & Authentication
 
-`/etc/systemd/system/flamehaven.service`
-
-```ini
-[Unit]
-Description=Flamehaven FileSearch API
-After=network.target
-
-[Service]
-Environment="GEMINI_API_KEY=/etc/secrets/gemini.key"
-Environment="ENVIRONMENT=production"
-WorkingDirectory=/opt/flamehaven
-ExecStart=/opt/flamehaven/.venv/bin/flamehaven-api
-User=flamehaven
-Group=flamehaven
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable with `systemctl enable --now flamehaven`.
-
----
-
-## 4. Reverse Proxy & TLS
-
-Example nginx snippet:
-
-```nginx
-server {
-    listen 443 ssl;
-    server_name search.example.com;
-
-    ssl_certificate /etc/letsencrypt/live/search/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/search/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8000;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Host $host;
-    }
-}
-```
-
-Enable HTTP/2 and OCSP stapling for best performance.
-
----
-
-## 5. Scaling Strategy
-
-| Scenario | Recommendation |
-|----------|---------------|
-| < 50 req/min | Single instance (Uvicorn, 2 workers) |
-| 50–500 req/min | Gunicorn with `--workers $(CPU*2)` + `--worker-class uvicorn.workers.UvicornWorker` |
-| > 500 req/min | Horizontal scaling behind load balancer; externalize cache (Redis) |
-
-Set RATE limits more aggressively when running multiple replicas to avoid
-exhausting Gemini quota.
-
----
-
-## 6. Observability
-
-1. **Metrics** – Scrape `/prometheus` (requires `FLAMEHAVEN_METRICS_ENABLED=1` and admin access unless internal). Example configuration for Prometheus:
-   ```yaml
-   - job_name: flamehaven
-     scrape_interval: 15s
-     metrics_path: /prometheus
-     static_configs:
-       - targets: ['flamehaven:8000']
+1. Run `python - <<'PY'` snippet below to ensure whitespace was trimmed.
+   ```python
+   import os
+   key = os.getenv("GEMINI_API_KEY")
+   print("Key length:", len(key or ""))
+   print("Contains space:", " " in (key or ""))
    ```
-2. **Logging** – Send STDOUT to Loki/ELK. JSON logs contain
-   `service`, `version`, `request_id`, `environment`.
-3. **Tracing** – Propagate `X-Request-ID` through reverse proxy to correlate    
-   across services.
+2. Keys copied from emails often include smart quotes—paste them into a plain
+   text editor first.
+3. For CI, use repository secrets and pass them as `env` in workflows instead of
+   committing `.env`.
 
 ---
 
-## 7. PostgreSQL Backend (Optional)
+## 3. Server Startup Issues
 
-Use PostgreSQL to persist local fallback metadata across restarts and optionally
-back the vector store with pgvector. Metadata persistence is only used in
-offline/local fallback mode (no external LLM).
+| Symptom | Fix |
+|---------|-----|
+| `RuntimeError: Event loop is closed` on Windows | Use `python -m uvicorn flamehaven_filesearch.api:app --reload --loop asyncio` |
+| `Address already in use` | Another process occupies `:8000`. Kill it or set `PORT=8080`. |
+| Logs show `Service not initialized` | Startup hook failed. Run `ENVIRONMENT=development flamehaven-api` to get verbose tracebacks. |
 
-**Environment variables**
+**Checklist:**
+
+- [ ] `pip check` passes.
+- [ ] `GEMINI_API_KEY` exported.
+- [ ] `DATA_DIR` writable (default: cwd).
+- [ ] `uvicorn` reachable (`which uvicorn`).
+
+---
+
+## 4. Upload Problems
+
+### Hidden & Path Traversal Files
+
+The validators reject filenames containing path separators, reserved names, or
+leading dots. The response body includes `detail` explaining the decision. If
+you genuinely need to import such files, rename them before upload.
+
+### Large Files (>50MB)
+
+| Option | Description |
+|--------|-------------|
+| Increase limit | `export MAX_FILE_SIZE_MB=200` before starting the API |
+| Split PDFs | Use `pypdf` or `gs` to split into chapters |
+| Batch CLI | Call `FlamehavenFileSearch.upload_files([...])` so errors are grouped |
+
+---
+
+## 5. Search Quality
+
+1. **Cache Miss vs Hit** – Check logs for `Cache MISS` messages. First queries
+   will be slower (~2-3 s). Repeated queries should drop below 10 ms.
+2. **Temperature** – For more deterministic answers set
+   `searcher.search(..., temperature=0.1)`.
+3. **Max Sources** – Reduce `config.max_sources` to avoid noisy citations.
+4. **Prompt Hygiene** – Avoid overly long queries; the validator clamps to 1 000
+   characters. Shorter, direct questions produce better answers.
+
+---
+
+## 6. Rate Limiting
+
+Default limits: `10/minute` for uploads, `100/minute` for searches/metrics.
+
+- To override, set environment variable `UPLOAD_RATE_LIMIT=30/minute` (and
+  similar for other endpoints) before launching the API.
+- During pytest runs the custom `rate_limit_key` isolates suites via the
+  `PYTEST_CURRENT_TEST` marker. If you run multiple local servers concurrently,
+  export different `RATE_LIMIT_PREFIX` values.
+
+---
+
+## 7. Logging & Diagnostics
+
+| Use Case | Command |
+|----------|---------|
+| Structured logs | `ENVIRONMENT=production flamehaven-api` (default) |
+| Human-readable logs | `ENVIRONMENT=development flamehaven-api` |
+| Trace request IDs | `curl -H "X-Request-ID: debug-123" ...` |
+| Export Prometheus snapshot | `FLAMEHAVEN_METRICS_ENABLED=1 curl http://localhost:8000/prometheus > metrics.prom` |
+
+If logs are missing, ensure your container runtime pipes STDOUT/STDERR to the
+host (e.g., `docker logs`).
+
+---
+
+## 8. Docker & Deployment
+
+| Issue | Resolution |
+|-------|------------|
+| `ModuleNotFoundError` in container | Rebuild after `pyproject.toml` edits: `docker build --no-cache ...` |
+| Volume permissions | Run `docker run -u $(id -u):$(id -g)` or adjust `DATA_DIR` owner |
+| Health endpoint unreachable | Ensure reverse proxy forwards `/health` without authentication |
+
+---
+
+## 9. Support Channels
+
+- **GitHub Discussions** for “How do I…” questions.
+- **GitHub Issues** for reproducible bugs (include logs & `curl /health` output).
+- **Security vulnerabilities**: email `security@flamehaven.space`.
+
+When filing issues, attach:
 
 ```
-POSTGRES_ENABLED=1
-POSTGRES_DSN=postgresql://user:pass@host:5432/flamehaven
-POSTGRES_SCHEMA=public
-VECTOR_BACKEND=postgres
-VECTOR_POSTGRES_TABLE=flamehaven_vectors
-VISION_ENABLED=0
-VISION_PROVIDER=auto
+Environment: macOS 14.6, Python 3.11.9, flamehaven-filesearch 1.1.0
+Command: curl ...
+Expected: ...
+Actual: ...
+Logs: (attach relevant snippet)
 ```
 
-**Notes**
-
-- Tables are auto-created on startup.
-- The vector backend requires the `pgvector` extension.
-- Set `VECTOR_BACKEND=memory` to keep vectors in-process.
-- Use a dedicated schema to isolate Flamehaven metadata.
-- Restrict network access to the database host only.
-
----
-
-## 8. Backups & Disaster Recovery
-
-- **Documents**: If using local storage, back up `/srv/flamehaven/data`. Consider
-  object storage (S3, GCS) for durability.
-- **Configuration**: Store `.env.production` in secure secret manager.
-- **Rotation**: Regenerate Gemini API key every 90 days. Update secrets via
-  CI/CD pipeline.
-
----
-
-## 9. Security Hardening
-
-- Run container as non-root (`USER 1000`).
-- Enable `ufw`/`iptables` to allow ingress only on 80/443.
-- Add WAF rules for `/api/upload/*`.
-- Periodically run `gitleaks` and `trufflehog` (already configured in CI).
-- Keep dependencies up to date (`pip install -U flamehaven-filesearch`).
-
----
-
-## 10. Production Checklist
-
-- [ ] TLS certificate valid and auto-renewed.
-- [ ] Rate limits tuned for workload.
-- [ ] Prometheus scrape working; alerts configured for `errors_total` and
-  `rate_limit_exceeded`.
-- [ ] Backups tested.
-- [ ] Runbook stored with the operations team.
-
-With these steps you can safely run Flamehaven FileSearch in production for
-internal knowledge bases or customer-facing search experiences.
+Having this information drastically shortens turnaround time.
